@@ -13,10 +13,10 @@ Needs only the Xcode Command Line Tools (`xcode-select --install`).
 ```
 
 ```bash
-cp -R build/Glint.app /Applications/ && open /Applications/Glint.app
+pkill -x Glint; rm -rf /Applications/Glint.app; cp -R build/Glint.app /Applications/ && open /Applications/Glint.app
 ```
 
-On the first capture, macOS asks for Screen Recording access. Turn on Glint in System Settings > Privacy & Security, then quit and reopen it.
+Opening Glint shows a welcome window with the shortcut, or with the steps to allow Screen Recording if it isn't allowed yet. It doesn't appear when Glint opens at login.
 
 ## Use
 
@@ -39,7 +39,7 @@ Screenshots stay on your Mac. There is no upload feature and the app makes no ne
 ./test.sh
 ```
 
-Sends synthetic mouse and keyboard events to the overlay and checks the exported pixels. It also writes `build/test-overlay.png` and `build/test-export.png` to look at.
+Sends synthetic mouse and keyboard events to the overlay and checks the exported pixels. It also writes `build/test-*.png` previews to look at.
 
 ## Permission stops working after a rebuild
 

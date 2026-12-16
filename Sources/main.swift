@@ -5,6 +5,8 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let capture = CaptureController()
+    private let welcome = WelcomeWindow()
+    private var shortcutWorks = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Glint")
@@ -17,13 +19,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu.addItem(withTitle: "Quit Glint", action: #selector(NSApplication.terminate), keyEquivalent: "q")
         statusItem.menu = menu
 
-        if !HotKey.register({ [weak self] in MainActor.assumeIsolated { self?.takeScreenshot() } }) {
-            NSLog("Glint: ⇧⌘9 is used by another app. Use the menu bar icon instead.")
-            item.keyEquivalent = ""
-        }
+        shortcutWorks = HotKey.register { [weak self] in MainActor.assumeIsolated { self?.takeScreenshot() } }
+        if !shortcutWorks { item.keyEquivalent = "" }
+
+        if !openedAtLogin { showWelcome() }
     }
 
-    @objc private func takeScreenshot() { capture.start() }
+    /// Opening Glint while it's already running would otherwise do nothing visible.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showWelcome()
+        return false
+    }
+
+    private var openedAtLogin: Bool {
+        NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    private func showWelcome() {
+        welcome.show(shortcutWorks: shortcutWorks) { [weak self] in self?.takeScreenshot() }
+    }
+
+    @objc private func takeScreenshot() {
+        guard CGPreflightScreenCaptureAccess() else { return showWelcome() }
+        welcome.close()
+        capture.start()
+    }
 
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp

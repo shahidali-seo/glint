@@ -13,7 +13,8 @@ final class CaptureController {
     private var isCapturing = false
 
     func start() {
-        guard panels.isEmpty, !isCapturing, hasPermission() else { return }
+        // An open alert would block clicks on the overlay, so don't start behind one.
+        guard panels.isEmpty, !isCapturing, NSApp.modalWindow == nil else { return }
         isCapturing = true
         Task {
             defer { isCapturing = false }
@@ -27,26 +28,6 @@ final class CaptureController {
                 showError("Couldn't capture the screen", error)
             }
         }
-    }
-
-    private func hasPermission() -> Bool {
-        if CGPreflightScreenCaptureAccess() { return true }
-        // macOS shows its own prompt only once, so after that we have to point to the setting ourselves.
-        if !UserDefaults.standard.bool(forKey: "askedForPermission") {
-            UserDefaults.standard.set(true, forKey: "askedForPermission")
-            CGRequestScreenCaptureAccess()
-            return false
-        }
-        let alert = NSAlert()
-        alert.messageText = "Glint needs Screen Recording access"
-        alert.informativeText = "Turn on Glint in System Settings, under Privacy & Security, then quit and reopen Glint."
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate()
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
-        }
-        return false
     }
 
     private func captureScreens() async throws -> [(screen: NSScreen, image: CGImage)] {

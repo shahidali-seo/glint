@@ -1,5 +1,6 @@
 // Drives OverlayView with synthetic events over a fake 2x screenshot and checks the exported pixels.
 import AppKit
+import SwiftUI
 
 final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
@@ -114,6 +115,18 @@ let composite = NSImage(size: size, flipped: false) { rect in
 }
 try NSBitmapImageRep(data: composite.tiffRepresentation!)!.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-overlay.png"))
 try NSBitmapImageRep(cgImage: marked).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-export.png"))
+
+// Welcome window, in each state
+for (name, hasAccess, shortcutWorks) in [("ready", true, true), ("no-shortcut", true, false), ("no-access", false, true)] {
+    let host = NSHostingView(rootView: WelcomeView(hasAccess: hasAccess, shortcutWorks: shortcutWorks, primaryAction: {}, close: {})
+        .background(Color(nsColor: .windowBackgroundColor)))
+    let window = NSWindow(contentRect: CGRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+    host.cacheDisplay(in: host.bounds, to: bitmap)
+    try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-welcome-\(name).png"))
+}
 
 // Keyboard
 _ = view.performKeyEquivalent(with: key("z"))
