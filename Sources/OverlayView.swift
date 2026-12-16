@@ -1,8 +1,13 @@
 import AppKit
+import CoreImage
 
 /// Covers one screen. Handles region selection, annotation and the toolbar.
 /// The frozen screenshot sits in a layer behind this view; this view draws only what goes on top.
 final class OverlayView: NSView, NSTextFieldDelegate {
+    enum Action {
+        case copy, copyText, save, saveToCloud, pin, share, cancel
+    }
+
     private enum Drag {
         case selecting(anchor: CGPoint)
         case moving(start: CGPoint, original: CGRect)
@@ -20,18 +25,25 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     let image: CGImage
     var onSelectionStarted: () -> Void = {}
-    var onCopy: () -> Void = {}
-    var onSave: () -> Void = {}
-    var onCancel: () -> Void = {}
+    var onAction: (Action) -> Void = { _ in }
+    /// Windows on this screen, front to back, in view coordinates. Clicking one selects it.
+    var windowFrames: [CGRect] = []
 
     private(set) var selection: CGRect?
     private(set) var annotations: [Annotation] = []
     private(set) var tool: Tool?
     private var color = OverlayView.colors[0]
+    private var sizes: [Int: CGFloat] = [0: 3, 1: 18, 2: 20, 3: 20, 4: 14] // By Tool.sizeGroup
+    private var blurredImages: [CGFloat: CGImage] = [:]
+    private var hoveredWindow: CGRect?
     private var drag: Drag?
     private var textField: NSTextField?
     private var toolButtons: [NSButton] = []
     private var colorButtons: [NSButton] = []
+    private let sizeLabel = NSTextField(labelWithString: "")
+    private var sizeButtons: [NSButton] = []
+    private(set) var cloudButton = NSButton()
+    private(set) var shareButton = NSButton()
     private lazy var toolbar = makeToolbar()
 
     /// Screenshot pixels per view point (2 on Retina).
@@ -42,7 +54,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         super.init(frame: CGRect(origin: .zero, size: size))
         toolbar.isHidden = true
         addSubview(toolbar)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
         updateToolbar()
     }
 
@@ -55,17 +67,22 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         let dim = NSBezierPath(rect: bounds)
-        if let selection { dim.append(NSBezierPath(rect: selection).reversed) }
+        if let clear = selection ?? hoveredWindow { dim.append(NSBezierPath(rect: clear).reversed) }
         NSColor.black.withAlphaComponent(0.45).setFill()
         dim.fill()
 
         guard let selection else {
-            drawLabel("Drag to select an area.  ⌘A: whole screen.  Esc: cancel.", centeredAt: CGPoint(x: bounds.midX, y: bounds.midY))
+            drawLabel("Drag to select an area, or click a window.  ⌘A: whole screen.  Esc: cancel.",
+                      centeredAt: CGPoint(x: bounds.midX, y: bounds.midY))
             return
         }
 
         NSGraphicsContext.saveGraphicsState()
         selection.clip()
+        // The highlighter blends with the pixels under it, so it needs the screenshot in this view too.
+        if annotations.contains(where: { $0.tool == .highlighter }) {
+            NSGraphicsContext.current?.cgContext.draw(image, in: bounds)
+        }
         annotations.forEach { $0.draw() }
         NSGraphicsContext.restoreGraphicsState()
 
@@ -125,6 +142,16 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         return context.makeImage()
     }
 
+    private func blurredImage(strength: CGFloat) -> CGImage? {
+        if let cached = blurredImages[strength] { return cached }
+        let source = CIImage(cgImage: image)
+        let output = source.clampedToExtent().applyingGaussianBlur(sigma: strength * scale).cropped(to: source.extent)
+        let result = CIContext().createCGImage(output, from: source.extent, format: .RGBA8,
+                                               colorSpace: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!)
+        blurredImages[strength] = result
+        return result
+    }
+
     // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
@@ -141,7 +168,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
                 if tool == .text {
                     beginText(at: point)
                 } else {
-                    annotations.append(Annotation(tool: tool, color: color, points: [point, point]))
+                    annotations.append(makeAnnotation(tool, at: point))
                     drag = .drawing
                 }
             } else if selection.contains(point) {
@@ -175,7 +202,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         case .drawing:
             let index = annotations.count - 1
             switch annotations[index].tool {
-            case .pen, .marker: annotations[index].points.append(point)
+            case .pen, .highlighter: annotations[index].points.append(point)
             default: annotations[index].points[1] = point
             }
         case nil:
@@ -189,13 +216,33 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         drag = nil
         // A click without a drag, or a sliver, is not a usable selection.
         if let current = selection, current.width < 4 || current.height < 4 { selection = nil }
+        if selection == nil { selection = hoveredWindow }
+        hoveredWindow = nil
         layoutToolbar()
         needsDisplay = true
         updateCursor(at: location(of: event))
     }
 
     override func mouseMoved(with event: NSEvent) {
-        updateCursor(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateCursor(at: point)
+        let hovered = selection == nil ? windowFrames.first { $0.contains(point) } : nil
+        if hovered != hoveredWindow {
+            hoveredWindow = hovered
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredWindow = nil
+        needsDisplay = true
+    }
+
+    private func makeAnnotation(_ tool: Tool, at point: CGPoint) -> Annotation {
+        var annotation = Annotation(tool: tool, color: color, size: size(of: tool), points: [point, point])
+        if tool == .step { annotation.text = String(annotations.count { $0.tool == .step } + 1) }
+        if tool == .blur { annotation.blurred = blurredImage(strength: annotation.size).map { ($0, bounds) } }
+        return annotation
     }
 
     private func updateCursor(at point: CGPoint) {
@@ -232,15 +279,20 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     // MARK: Keyboard
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { onCancel() } else { super.keyDown(with: event) }
+        if event.keyCode == 53 { onAction(.cancel) } else { super.keyDown(with: event) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
-        case "c" where selection != nil: onCopy()
-        case "s" where selection != nil: onSave()
+        case "c" where selection != nil: onAction(.copy)
+        case "s" where selection != nil: onAction(.save)
+        case "t" where selection != nil: onAction(.copyText)
+        case "p" where selection != nil: onAction(.pin)
+        case "u" where selection != nil: onAction(.saveToCloud)
         case "z": undo()
+        case "=": changeSize(by: 1)
+        case "-": changeSize(by: -1)
         case "a" where textField == nil: selectAll(nil)
         default: return false
         }
@@ -271,7 +323,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     private func beginText(at point: CGPoint) {
         let field = NSTextField(string: "")
-        field.font = Annotation.font
+        field.font = Annotation.font(size: size(of: .text))
         field.textColor = color
         field.isBordered = false
         field.drawsBackground = false
@@ -284,9 +336,13 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(field)
     }
 
-    func controlTextDidChange(_ notification: Notification) {
+    func controlTextDidChange(_ notification: Notification) { fitTextField() }
+
+    private func fitTextField() {
         guard let field = textField else { return }
-        field.setFrameSize(CGSize(width: field.attributedStringValue.size().width + 40, height: field.frame.height))
+        let middle = field.frame.midY, height = field.cell!.cellSize.height
+        field.frame = CGRect(x: field.frame.minX, y: middle - height / 2,
+                             width: field.attributedStringValue.size().width + field.font!.pointSize * 2, height: height)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
@@ -302,7 +358,7 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         guard let field = textField else { return }
         if !field.stringValue.isEmpty {
             // NSTextField insets its text by 2 points.
-            annotations.append(Annotation(tool: .text, color: field.textColor ?? color,
+            annotations.append(Annotation(tool: .text, color: field.textColor ?? color, size: field.font!.pointSize,
                                           points: [CGPoint(x: field.frame.minX + 2, y: field.frame.minY)],
                                           text: field.stringValue))
         }
@@ -325,16 +381,32 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             button("circle.fill", $1, #selector(pickColor(_:)), tag: $0)
         }
         for (button, color) in zip(colorButtons, Self.colors) { button.contentTintColor = color }
-        let actions = [
-            button("arrow.uturn.backward", "Undo (⌘Z)", #selector(undo)),
+        sizeButtons = [button("minus", "Smaller (⌘−)", #selector(smaller)), button("plus", "Larger (⌘=)", #selector(larger))]
+        sizeLabel.textColor = .white
+        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        sizeLabel.alignment = .center
+        sizeLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        cloudButton = button("icloud.and.arrow.up", "Save to Cloud Folder (⌘U)", #selector(cloudClicked))
+        shareButton = button("square.and.arrow.up", "Share", #selector(shareClicked))
+
+        let top = NSStackView(views: toolButtons + [sizeButtons[0], sizeLabel, sizeButtons[1],
+                                                    button("arrow.uturn.backward", "Undo (⌘Z)", #selector(undo))])
+        top.setCustomSpacing(12, after: toolButtons.last!)
+        top.setCustomSpacing(12, after: sizeButtons[1])
+        let bottom = NSStackView(views: colorButtons + [
+            button("text.viewfinder", "Copy Text (⌘T)", #selector(copyTextClicked)),
+            button("pin", "Pin to Screen (⌘P)", #selector(pinClicked)),
+            cloudButton, shareButton,
             button("doc.on.doc", "Copy (⌘C)", #selector(copyClicked)),
             button("square.and.arrow.down", "Save (⌘S)", #selector(saveClicked)),
             button("xmark", "Close (Esc)", #selector(cancelClicked)),
-        ]
-        let stack = NSStackView(views: toolButtons + colorButtons + actions)
+        ])
+        bottom.setCustomSpacing(12, after: colorButtons.last!)
+        for row in [top, bottom] { row.spacing = 2 }
+        let stack = NSStackView(views: [top, bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
         stack.spacing = 2
-        stack.setCustomSpacing(12, after: toolButtons.last!)
-        stack.setCustomSpacing(12, after: colorButtons.last!)
         stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
 
         let bar = ToolbarView(frame: CGRect(origin: .zero, size: stack.fittingSize))
@@ -366,6 +438,20 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         let highlight = NSColor(white: 1, alpha: 0.25).cgColor
         for button in toolButtons { button.layer?.backgroundColor = button.tag == tool?.rawValue ? highlight : nil }
         for button in colorButtons { button.layer?.backgroundColor = Self.colors[button.tag] == color ? highlight : nil }
+        sizeLabel.stringValue = tool.map { "\(Int(size(of: $0))) pt" } ?? "–"
+        for button in sizeButtons { button.isEnabled = tool != nil }
+    }
+
+    private func size(of tool: Tool) -> CGFloat { sizes[tool.sizeGroup]! }
+
+    private func changeSize(by step: Int) {
+        guard let tool, let index = tool.sizes.firstIndex(of: size(of: tool)) else { return }
+        sizes[tool.sizeGroup] = tool.sizes[min(max(index + step, 0), tool.sizes.count - 1)]
+        if let textField {
+            textField.font = Annotation.font(size: size(of: .text))
+            fitTextField()
+        }
+        updateToolbar()
     }
 
     /// Below the selection if it fits, otherwise above, otherwise inside its bottom edge.
@@ -396,9 +482,15 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         updateToolbar()
     }
 
-    @objc private func copyClicked() { onCopy() }
-    @objc private func saveClicked() { onSave() }
-    @objc private func cancelClicked() { onCancel() }
+    @objc private func smaller() { changeSize(by: -1) }
+    @objc private func larger() { changeSize(by: 1) }
+    @objc private func copyTextClicked() { onAction(.copyText) }
+    @objc private func pinClicked() { onAction(.pin) }
+    @objc private func cloudClicked() { onAction(.saveToCloud) }
+    @objc private func shareClicked() { onAction(.share) }
+    @objc private func copyClicked() { onAction(.copy) }
+    @objc private func saveClicked() { onAction(.save) }
+    @objc private func cancelClicked() { onAction(.cancel) }
 }
 
 /// Swallows clicks in the gaps between buttons so they don't reach the overlay.

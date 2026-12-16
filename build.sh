@@ -6,8 +6,9 @@ cd "$(dirname "$0")"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/glint.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Glint.app"
-mkdir -p "$app/Contents/MacOS" build
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" build
 cp -X Info.plist "$app/Contents/"
+cp -X Resources/Glint.icns LICENSE "$app/Contents/Resources/"
 swiftc -O -swift-version 6 -target arm64-apple-macos14.0 Sources/*.swift -o "$app/Contents/MacOS/Glint"
 codesign --force --sign - "$app"
 rm -rf build/Glint.app

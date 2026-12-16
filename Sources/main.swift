@@ -2,7 +2,10 @@ import AppKit
 import ServiceManagement
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let pointerItem = NSUserInterfaceItemIdentifier("pointer")
+    private static let loginItem = NSUserInterfaceItemIdentifier("login")
+
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let capture = CaptureController()
     private let welcome = WelcomeWindow()
@@ -14,10 +17,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let menu = NSMenu()
         let item = menu.addItem(withTitle: "Take Screenshot", action: #selector(takeScreenshot), keyEquivalent: "9")
         item.keyEquivalentModifierMask = [.command, .shift]
+        let pointer = ActionItem("Include Mouse Pointer") { CaptureController.includesPointer.toggle() }
+        pointer.identifier = Self.pointerItem
+        menu.addItem(pointer)
+        let cloud = menu.addItem(withTitle: "Cloud Folder", action: nil, keyEquivalent: "")
+        cloud.submenu = NSMenu()
+        cloud.submenu?.delegate = capture
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        let login = ActionItem("Open at Login") { [weak self] in self?.toggleLogin() }
+        login.identifier = Self.loginItem
+        menu.addItem(login)
+        menu.addItem(ActionItem("How to Use Glint") { NSWorkspace.shared.open(URL(string: "https://mandato.agency/glint/usage/")!) })
+        menu.addItem(ActionItem("About Glint") {
+            NSApp.activate()
+            NSApp.orderFrontStandardAboutPanel(nil)
+        })
         menu.addItem(withTitle: "Quit Glint", action: #selector(NSApplication.terminate), keyEquivalent: "q")
+        menu.delegate = self
         statusItem.menu = menu
+        capture.statusButton = statusItem.button
 
         shortcutWorks = HotKey.register { [weak self] in MainActor.assumeIsolated { self?.takeScreenshot() } }
         if !shortcutWorks { item.keyEquivalent = "" }
@@ -46,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         capture.start()
     }
 
-    @objc private func toggleLogin() {
+    private func toggleLogin() {
         let service = SMAppService.mainApp
         do {
             if service.status == .enabled { try service.unregister() } else { try service.register() }
@@ -56,9 +74,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(toggleLogin) { item.state = SMAppService.mainApp.status == .enabled ? .on : .off }
-        return true
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.items.first { $0.identifier == Self.pointerItem }?.state = CaptureController.includesPointer ? .on : .off
+        menu.items.first { $0.identifier == Self.loginItem }?.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 }
 

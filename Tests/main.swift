@@ -82,7 +82,7 @@ click("Pen"); click("White"); drag((0...60).map { (step: Int) -> (CGFloat, CGFlo
     let t = CGFloat(step)
     return (550 + t * 4, 350 + 40 * sin(t / 5))
 })
-click("Marker"); click("Yellow"); drag([(350, 480), (600, 480)])
+click("Highlighter"); click("Yellow"); drag([(350, 480), (600, 480)])
 check(view.annotations.count == 5, "each tool adds one annotation")
 check(view.selection == CGRect(x: 50, y: 80, width: 800, height: 470), "drawing leaves the selection alone")
 drag([(20, 30), (40, 60)])
@@ -106,14 +106,6 @@ let edge = pixel(marked, 100, 140)
 check(edge[0] > 200 && edge[1] < 120, "rectangle is in the export \(edge)")
 check(pixel(marked, 700, 800) == pixel(shot, 800, 900), "unmarked pixels are unchanged")
 
-// Screen view, composed the way the panel shows it.
-let live = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-view.cacheDisplay(in: view.bounds, to: live)
-let composite = NSImage(size: size, flipped: false) { rect in
-    NSGraphicsContext.current!.cgContext.draw(shot, in: rect)
-    return live.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
-}
-try NSBitmapImageRep(data: composite.tiffRepresentation!)!.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-overlay.png"))
 try NSBitmapImageRep(cgImage: marked).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-export.png"))
 
 // Welcome window, in each state
@@ -128,14 +120,122 @@ for (name, hasAccess, shortcutWorks) in [("ready", true, true), ("no-shortcut", 
     try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-welcome-\(name).png"))
 }
 
+let onGradient = pixel(marked, 800, 140), under = pixel(shot, 900, 260) // Highlighter at view (450, 480)
+check(onGradient != under && onGradient[2] < under[2], "highlighter tints the export \(under) -> \(onGradient)")
+
+// Sizes
+@MainActor func sizeText() -> String { (buttons(view).first { $0.toolTip!.hasPrefix("Smaller") }!.superview!.subviews.compactMap { $0 as? NSTextField }.first!).stringValue }
+click("Rectangle")
+check(sizeText() == "3 pt", "border width starts at 3 pt")
+for _ in 0..<3 { click("Larger") }
+drag([(650, 450), (800, 520)])
+check(view.annotations.last?.size == 8, "larger border width is used")
+click("Line")
+check(sizeText() == "8 pt", "shapes share the border width")
+for _ in 0..<20 { click("Smaller") }
+check(sizeText() == "1 pt", "border width stops at the smallest size")
+click("Text")
+check(sizeText() == "20 pt", "text has its own size")
+click("Larger"); click("Larger")
+view.mouseDown(with: mouse(.leftMouseDown, 400, 180))
+let sized = view.subviews.compactMap { $0 as? NSTextField }.first!
+(sized.currentEditor() as? NSTextView)?.insertText("Big", replacementRange: NSRange(location: NSNotFound, length: 0))
+_ = view.performKeyEquivalent(with: key("="))
+check(sized.font?.pointSize == 48, "⌘= resizes text while typing")
+(sized.currentEditor() as? NSTextView)?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+check(view.annotations.last?.size == 48, "text keeps its size")
+
+// Numbered steps
+click("Numbered"); click("Blue")
+drag([(600, 180), (600, 180)]); drag([(660, 180), (660, 180)]); drag([(720, 180), (720, 180)])
+check(view.annotations.suffix(3).map(\.text) == ["1", "2", "3"], "steps count up")
+_ = view.performKeyEquivalent(with: key("z")); drag([(720, 180), (720, 180)])
+check(view.annotations.last?.text == "3", "step numbers follow undo")
+
+// Blur, over a hard black and white edge
+do {
+    let context = CGContext(data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    context.setFillColor(.white); context.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
+    context.setFillColor(.black); context.fill(CGRect(x: 0, y: 0, width: 200, height: 400))
+    let blurView = OverlayView(image: context.makeImage()!, size: CGSize(width: 200, height: 200))
+    let blurPanel = KeyPanel(contentRect: blurView.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    blurPanel.contentView = blurView
+    @MainActor func send(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) {
+        let event = mouse(type, x, y)
+        switch type { case .leftMouseDown: blurView.mouseDown(with: event); case .leftMouseDragged: blurView.mouseDragged(with: event); default: blurView.mouseUp(with: event) }
+    }
+    blurView.selectAll(nil)
+    buttons(blurView).first { $0.toolTip == "Blur" }!.performClick(nil)
+    send(.leftMouseDown, 50, 100); send(.leftMouseDragged, 150, 180); send(.leftMouseUp, 150, 180)
+    let result = blurView.renderSelection()!
+    let inside = pixel(result, 190, 120)[0], outside = pixel(result, 190, 300)[0]
+    check(inside > 60 && inside < 200, "blur smears the edge inside the box (\(inside))")
+    check(outside == 0, "blur leaves pixels outside the box alone")
+}
+
+// Clicking a window
+do {
+    let picker = OverlayView(image: shot, size: size)
+    picker.windowFrames = [CGRect(x: 100, y: 100, width: 200, height: 150), CGRect(x: 50, y: 50, width: 500, height: 400)]
+    let pickerPanel = KeyPanel(contentRect: picker.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    pickerPanel.contentView = picker
+    @MainActor func click(_ x: CGFloat, _ y: CGFloat) {
+        picker.mouseMoved(with: mouse(.mouseMoved, x, y)); picker.mouseDown(with: mouse(.leftMouseDown, x, y)); picker.mouseUp(with: mouse(.leftMouseUp, x, y))
+    }
+    click(150, 150)
+    check(picker.selection == picker.windowFrames[0], "a click selects the front window")
+    picker.clearSelection(); click(500, 400)
+    check(picker.selection == picker.windowFrames[1], "a click elsewhere selects the window behind")
+    picker.clearSelection(); click(850, 550)
+    check(picker.selection == nil, "a click on the desktop selects nothing")
+}
+
+// Text and QR codes
+do {
+    let picture = NSImage(size: CGSize(width: 700, height: 300), flipped: false) { rect in
+        NSColor.white.setFill(); rect.fill()
+        ("Invoice number 48213" as NSString).draw(at: CGPoint(x: 20, y: 120), withAttributes: [.font: NSFont.systemFont(ofSize: 36), .foregroundColor: NSColor.black])
+        let code = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data("https://mandato.agency/glint/".utf8)])!.outputImage!
+            .transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        NSCIImageRep(ciImage: code).draw(in: CGRect(x: 480, y: 50, width: 200, height: 200))
+        return true
+    }
+    let found = (try? await Shot.text(in: picture.cgImage(forProposedRect: nil, context: nil, hints: nil)!)) ?? "(failed)"
+    check(found.contains("Invoice number 48213"), "reads text")
+    check(found.contains("https://mandato.agency/glint/"), "reads QR codes")
+}
+
+// Cloud folder names
+@MainActor func cloudName(_ path: String) -> String { CloudFolder.name(of: URL(fileURLWithPath: path, isDirectory: true)) }
+check(cloudName("/Users/a/Library/CloudStorage/GoogleDrive-me@example.com/My Drive/Shots") == "Google Drive (me@example.com)", "names Google Drive")
+check(cloudName("/Users/a/Library/CloudStorage/OneDrive-Personal") == "OneDrive", "names OneDrive")
+check(cloudName("/Users/a/Library/CloudStorage/Dropbox/Shots") == "Dropbox", "names Dropbox")
+check(cloudName("/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Shots") == "iCloud Drive", "names iCloud Drive")
+check(cloudName("/Users/a/Pictures/Shots") == "Shots", "names any other folder")
+
+// Overlay preview with every tool, composed the way the panel shows it
+click("Blur"); drag([(100, 100), (330, 160)])
+let full = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+view.cacheDisplay(in: view.bounds, to: full)
+let preview = NSImage(size: size, flipped: false) { rect in
+    NSGraphicsContext.current!.cgContext.draw(shot, in: rect)
+    return full.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+}
+try NSBitmapImageRep(data: preview.tiffRepresentation!)!.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "build/test-overlay.png"))
+let marks = view.annotations.count
+
 // Keyboard
 _ = view.performKeyEquivalent(with: key("z"))
-check(view.annotations.count == 5, "⌘Z removes the last annotation")
-var copied = false, saved = false, cancelled = false
-view.onCopy = { copied = true }; view.onSave = { saved = true }; view.onCancel = { cancelled = true }
-_ = view.performKeyEquivalent(with: key("c")); _ = view.performKeyEquivalent(with: key("s"))
+check(view.annotations.count == marks - 1, "⌘Z removes the last annotation")
+var actions: [OverlayView.Action] = []
+view.onAction = { actions.append($0) }
+for char in ["c", "s", "t", "p", "u"] { _ = view.performKeyEquivalent(with: key(char)) }
 view.keyDown(with: key("\u{1b}", [], code: 53))
-check(copied && saved && cancelled, "⌘C, ⌘S and Esc fire")
+check(actions == [.copy, .save, .copyText, .pin, .saveToCloud, .cancel], "shortcuts fire the right actions")
+actions = []
+for label in ["Copy Text", "Pin", "Save to Cloud", "Share", "Copy (", "Save (", "Close"] { click(label) }
+check(actions == [.copyText, .pin, .saveToCloud, .share, .copy, .save, .cancel], "buttons fire the right actions")
 view.clearSelection()
 check(!view.performKeyEquivalent(with: key("c")), "⌘C does nothing without a selection")
 _ = view.performKeyEquivalent(with: key("a"))
